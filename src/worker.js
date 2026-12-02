@@ -91,6 +91,12 @@ function ensureSchema(env) {
       env.DB.prepare(`CREATE TABLE IF NOT EXISTS videos (
         id TEXT PRIMARY KEY, year TEXT, title TEXT, text TEXT, size INTEGER, parts INTEGER, part_size INTEGER,
         duration REAL, w INTEGER, h INTEGER, poster_size INTEGER, status TEXT, created_at TEXT)`),
+      // 记事本：时间都是毫秒数；rev 每改一次文字加 1，用来发现两个人同时改了同一条
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS notes (
+        id TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '', rev INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER, created_by TEXT, updated_at INTEGER, updated_by TEXT, edited_at INTEGER,
+        deleted_at INTEGER, deleted_by TEXT)`),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS notes_updated ON notes(updated_at)'),
     ]);
     // 旧版本的表缺的列补上：photos.size（照片占用的字节数）、places.kind（'wish' = 想去的地方）
     for (const sql of ['ALTER TABLE photos ADD COLUMN size INTEGER', 'ALTER TABLE places ADD COLUMN kind TEXT']) {
@@ -215,6 +221,7 @@ async function handleApi(request, env, url) {
   }
 
   if (kind === 'videos') return handleVideos(request, env, db, id, action, url);
+  if (kind === 'notes') return handleNotes(request, db, id, action, url);
 
   if (kind === 'places') {
     if (request.method === 'POST' && !id) {
@@ -333,6 +340,70 @@ async function handleApi(request, env, url) {
       const removed = await removeEmptyPlaces(db, [ph.place_id]);
       return json({ ok: true, removed });
     }
+  }
+  return json({ error: '不支持的操作' }, 404);
+}
+
+// ---------- 记事本：两个人都能写，存在 D1 ----------
+// 网页每隔几秒拿一次「某个时间之后改过的笔记」，所以对方写的字几秒内就能看到。
+// 改文字时要带上打开时的 rev：如果对方已经先改了（rev 对不上），这次不覆盖，网页会把这份另存成新笔记。
+// 删除先放进「最近删除」，30 天后才真正删掉；空笔记删除时直接标成很早以前删的，下次就清理掉。
+const NOTE_MAX = 100000;
+const DAY_MS = 86400000;
+
+async function handleNotes(request, db, id, action, url) {
+  const m = request.method;
+  const now = Date.now();
+  const get = (nid) => db.prepare('SELECT * FROM notes WHERE id = ?').bind(nid).first();
+  const reply = (data, status = 200) => json({ ...data, now: Date.now() }, status);
+
+  if (!id && m === 'GET') {
+    const since = Number(url.searchParams.get('since'));
+    if (Number.isFinite(since) && since > 0) {
+      const rows = await db.prepare('SELECT * FROM notes WHERE updated_at >= ? ORDER BY updated_at').bind(since).all();
+      return reply({ notes: rows.results });
+    }
+    await db.prepare('DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?').bind(now - 30 * DAY_MS).run();
+    const rows = await db.prepare('SELECT * FROM notes ORDER BY updated_at').all();
+    return reply({ notes: rows.results });
+  }
+
+  const b = await request.json().catch(() => ({}));
+  const author = String(b.author ?? '').trim().slice(0, 20);
+  const text = String(b.text ?? '');
+  if (text.length > NOTE_MAX) return json({ error: '这条笔记太长了（最多 10 万字）' }, 400);
+
+  if (!id && m === 'POST') {
+    const nid = newId();
+    await db.prepare(`INSERT INTO notes (id, text, rev, pinned, created_at, created_by, updated_at, updated_by, edited_at)
+      VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?)`).bind(nid, text, now, author, now, author, now).run();
+    return reply({ note: await get(nid) });
+  }
+
+  if (!/^[0-9a-f]{16}$/.test(id || '')) return json({ error: '笔记不存在' }, 404);
+  const old = await get(id);
+  if (!old) return json({ error: '笔记不存在' }, 404);
+  const ts = Math.max(now, (old.updated_at || 0) + 1); // 保证每次改动的时间都比上一次晚
+
+  if (!action && m === 'PUT') {
+    // 只有 rev 还是打开时那个、而且没被删掉，才写进去
+    const res = await db.prepare(`UPDATE notes SET text = ?, rev = rev + 1, updated_at = ?, updated_by = ?, edited_at = ?
+      WHERE id = ? AND rev = ? AND deleted_at IS NULL`).bind(text, ts, author, ts, id, Number(b.base_rev)).run();
+    if (!res.meta.changes) return reply({ conflict: true, note: await get(id) }, 409);
+    return reply({ note: await get(id) });
+  }
+  if (action === 'pin' && m === 'POST') {
+    await db.prepare('UPDATE notes SET pinned = ?, updated_at = ? WHERE id = ?').bind(b.pinned ? 1 : 0, ts, id).run();
+    return reply({ note: await get(id) });
+  }
+  if (action === 'restore' && m === 'POST') {
+    await db.prepare('UPDATE notes SET deleted_at = NULL, deleted_by = NULL, updated_at = ? WHERE id = ?').bind(ts, id).run();
+    return reply({ note: await get(id) });
+  }
+  if (!action && m === 'DELETE') {
+    const when = String(old.text || '').trim() ? ts : 0; // 空笔记不进「最近删除」
+    await db.prepare('UPDATE notes SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?').bind(when, author, ts, id).run();
+    return reply({ note: await get(id) });
   }
   return json({ error: '不支持的操作' }, 404);
 }

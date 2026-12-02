@@ -198,7 +198,7 @@ function h(tag, props = {}, ...kids) {
 
 // 和 replaceChildren 一样，但会跳过 null / false（否则会显示成文字 "null"）
 function fill(el, ...kids) {
-  el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 }
 
 function fmtDate(s) {
@@ -246,10 +246,10 @@ function renderHeader() {
   setInterval(update, 60 * 1000);
 }
 
-// ---------- 路由：#/map、#/map/<地点>、#/album、#/album/<地点>、#/videos ----------
+// ---------- 路由：#/map、#/map/<地点>、#/album、#/album/<地点>、#/videos、#/notes、#/notes/<笔记> ----------
 function route() {
   const [, rawView, rawId] = (location.hash || '#/map').split('/');
-  const view = ['map', 'album', 'videos'].includes(rawView) ? rawView : 'map';
+  const view = ['map', 'album', 'videos', 'notes'].includes(rawView) ? rawView : 'map';
   const id = rawId ? decodeURIComponent(rawId) : null;
   document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === `view-${view}`));
   document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
@@ -258,6 +258,8 @@ function route() {
   if (view === 'map') showMap(id);
   if (view === 'album') showAlbum(id);
   if (view === 'videos') showVideos();
+  if (view === 'notes') showNotes(id);
+  else if (notes.ui) flushNote(); // 离开记事本时把没保存的字存好
 }
 
 // ---------- 地图 ----------
@@ -1715,6 +1717,508 @@ function closePlayer() {
   video.load();
   pl.hidden = true;
   document.body.style.overflow = '';
+}
+
+// ---------- 记事本：两个人都能写，打字时自动保存，几秒内同步到对方 ----------
+// 对方正在写同一条时，这边先只读，停笔几秒后自动解锁。
+// 万一两个人同时改了同一条，后保存的那份另存成一条新笔记，谁写的字都不会丢。
+const notes = {
+  list: new Map(), // id → 服务器上的笔记
+  loaded: false,
+  cursor: 0, // 已经拿到的最新改动时间（服务器时间，毫秒）
+  skew: 0, // 服务器时间 - 本机时间
+  me: null,
+  openId: null, // 正在看的笔记；'new' = 还没保存过的新笔记
+  baseRev: 0, // 打开（或上次保存）时的版本号
+  saved: '', // 这条笔记在服务器上的文字
+  saving: null,
+  timer: 0,
+  firstDirty: 0,
+  pollTimer: 0,
+  pollNow: null,
+  lastActive: Date.now(),
+  showDeleted: false,
+  asked: false,
+  ui: null,
+};
+const NOTE_ME_KEY = 'ourstory.me';
+const WRITING_MS = 8000; // 对方最近 8 秒内改过字 = 正在写
+
+const serverNow = () => Date.now() + notes.skew;
+function me() {
+  if (notes.me == null) {
+    try {
+      notes.me = localStorage.getItem(NOTE_ME_KEY) || '';
+    } catch {
+      notes.me = '';
+    }
+  }
+  return notes.me;
+}
+function setMe(name) {
+  notes.me = name;
+  try {
+    localStorage.setItem(NOTE_ME_KEY, name);
+  } catch {
+    /* 隐私模式存不了，只在这次打开时有效 */
+  }
+}
+const isDirty = () => !!notes.openId && !!notes.ui && notes.ui.text.value !== notes.saved;
+const othersWriting = (n) => !!n && n.deleted_at == null && !!n.updated_by && n.updated_by !== me()
+  && serverNow() - (n.edited_at || 0) < WRITING_MS;
+
+async function notesFetch(path, init = {}) {
+  const res = await fetch(path, { cache: 'no-store', ...init });
+  if (res.status === 401) {
+    location.href = '/login';
+    throw new Error('auth');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (typeof data.now === 'number') notes.skew = data.now - Date.now();
+  return { ok: res.ok, status: res.status, data };
+}
+
+// 收下服务器发来的笔记；打开着的那条如果被对方改了，而且这边没有没保存的字，就直接换成新内容
+function ingest(rows) {
+  let changed = false;
+  for (const r of rows || []) {
+    notes.cursor = Math.max(notes.cursor, r.updated_at || 0);
+    const cur = notes.list.get(r.id);
+    if (cur && cur.updated_at === r.updated_at && cur.rev === r.rev) continue;
+    notes.list.set(r.id, r);
+    changed = true;
+    if (r.id === notes.openId && r.rev !== notes.baseRev && r.deleted_at == null && !isDirty()) applyRemoteText(r);
+  }
+  return changed;
+}
+
+function applyRemoteText(r) {
+  const ta = notes.ui.text;
+  const old = ta.value;
+  const focused = document.activeElement === ta;
+  const [s, e] = [ta.selectionStart, ta.selectionEnd];
+  ta.value = r.text;
+  notes.saved = r.text;
+  notes.baseRev = r.rev;
+  if (!focused) return;
+  // 光标尽量留在原来的位置：改动在光标前面就跟着挪
+  let pre = 0;
+  while (pre < old.length && pre < r.text.length && old[pre] === r.text[pre]) pre++;
+  const shift = r.text.length - old.length;
+  const fix = (p) => (p <= pre ? p : Math.max(pre, p + shift));
+  ta.setSelectionRange(fix(s), fix(e));
+}
+
+function ingestOwn(n) {
+  if (!n) return;
+  notes.list.set(n.id, n);
+  notes.cursor = Math.max(notes.cursor, n.updated_at || 0);
+  renderNoteList();
+  renderEditorMeta();
+}
+
+async function showNotes(id) {
+  const root = $('#view-notes');
+  if (!state.enabled) {
+    fill(root, h('div', { class: 'empty', text: '记事本要用到网站的数据库（和在网站上传照片用的是同一个），这里还没有配置好。' }));
+    return;
+  }
+  buildNotesUi();
+  startNotesPolling();
+  if (!notes.loaded) {
+    setNoteStatus('读取中…');
+    try {
+      const r = await notesFetch('api/notes');
+      if (!r.ok) throw new Error(r.data.error || `读取失败（${r.status}）`);
+      ingest(r.data.notes);
+      notes.loaded = true;
+      setNoteStatus('');
+    } catch (e) {
+      if (e.message !== 'auth') fill(notes.ui.list, h('div', { class: 'notes-none', text: `笔记没读出来：${e.message}。刷新一下试试？` }));
+      return;
+    }
+  } else {
+    notes.pollNow?.();
+  }
+  if (id && id !== 'new' && !notes.list.has(id)) {
+    // 对方刚建的笔记，这边可能还没拉到：先拉一次
+    const r = await notesFetch(`api/notes?since=${notes.cursor}`).catch(() => null);
+    if (r?.ok && ingest(r.data.notes)) renderNoteList();
+  }
+  if (!me() && !notes.asked) {
+    notes.asked = true; // 关掉不填也行，这次打开就不再追着问了
+    await askName();
+  }
+  await openNote(id || null);
+  if (id === 'new') notes.ui.text.focus();
+}
+
+function buildNotesUi() {
+  if (notes.ui) return;
+  const text = h('textarea', { class: 'note-text', placeholder: '写点什么吧…', spellcheck: 'false', 'aria-label': '笔记内容' });
+  const ui = {
+    text,
+    list: h('div', { class: 'notes-list' }),
+    deleted: h('div', { class: 'notes-deleted' }),
+    meBtn: h('button', { class: 'notes-me', type: 'button', title: '换一个名字', onclick: () => askName() }),
+    meta: h('div', { class: 'note-meta' }),
+    status: h('span', { class: 'note-status' }),
+    banner: h('div', { class: 'note-banner', hidden: '' }),
+    pin: h('button', { class: 'note-btn', type: 'button', onclick: togglePin }, '置顶'),
+    del: h('button', { class: 'note-btn danger', type: 'button', onclick: deleteNote }, '删除'),
+  };
+  ui.editor = h('section', { class: 'note-editor blank' },
+    h('div', { class: 'note-bar' },
+      h('button', { class: 'note-back', type: 'button', onclick: () => go('#/notes') }, '‹ 全部'),
+      h('div', { class: 'note-info' }, ui.meta, ui.status),
+      ui.pin, ui.del),
+    ui.banner,
+    text,
+    h('div', { class: 'note-empty' },
+      h('div', {},
+        h('div', { class: 'note-empty-heart', text: '♥' }),
+        h('p', { text: '选一条笔记，或者写一条新的。' }),
+        h('p', { class: 'muted', text: '你们俩可以同时写，几秒内就会出现在对方那边。' }))));
+  ui.wrap = h('div', { class: 'notes-wrap' },
+    h('aside', { class: 'notes-side' },
+      h('div', { class: 'notes-head' },
+        h('h3', { text: '记事本' }),
+        h('button', { class: 'upload-btn', type: 'button', onclick: () => go('#/notes/new') }, '＋ 新笔记'),
+        ui.meBtn),
+      ui.list,
+      ui.deleted),
+    ui.editor);
+  fill($('#view-notes'), ui.wrap);
+  notes.ui = ui;
+
+  let relist = 0;
+  text.addEventListener('input', () => {
+    notes.lastActive = Date.now();
+    scheduleSave();
+    clearTimeout(relist);
+    relist = setTimeout(renderNoteList, 300); // 列表里的标题跟着变
+  });
+  text.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveNote();
+    }
+  });
+  // 关掉页面或切到别的 App 时，把没保存的字立刻发出去
+  window.addEventListener('pagehide', () => {
+    if (!isDirty()) return;
+    const body = notes.openId === 'new'
+      ? { m: 'POST', url: 'api/notes', data: { text: text.value, author: me() } }
+      : { m: 'PUT', url: `api/notes/${notes.openId}`, data: { text: text.value, base_rev: notes.baseRev, author: me() } };
+    fetch(body.url, { ...jsonBody(body.m, body.data), keepalive: true }).catch(() => {});
+  });
+}
+
+function setNoteStatus(msg, err = false) {
+  if (!notes.ui) return;
+  notes.ui.status.textContent = msg;
+  notes.ui.status.classList.toggle('err', err);
+}
+
+function noteLines(text) {
+  const lines = String(text || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  return [lines[0] || '', lines[1] || ''];
+}
+
+function timeAgo(ms) {
+  if (!ms) return '';
+  const diff = serverNow() - ms;
+  if (diff < 60000) return '刚刚';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+  const d = new Date(ms);
+  const t = new Date(serverNow());
+  const hm = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.toDateString() === t.toDateString()) return `今天 ${hm}`;
+  const y = new Date(t);
+  y.setDate(t.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `昨天 ${hm}`;
+  if (d.getFullYear() === t.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function renderNoteList() {
+  const ui = notes.ui;
+  if (!ui) return;
+  ui.meBtn.replaceChildren('我是 ', h('b', { text: me() || '（还没写名字）' }), ' · 改');
+  const all = [...notes.list.values()];
+  const live = all.filter((n) => n.deleted_at == null)
+    .sort((a, b) => (b.pinned - a.pinned) || (b.updated_at - a.updated_at));
+  const items = live.map(noteItem);
+  if (notes.openId === 'new') items.unshift(noteItem({ id: 'new', text: ui.text.value, pinned: 0, updated_at: serverNow(), updated_by: me() }));
+  fill(ui.list, items.length ? items : h('div', { class: 'notes-none', text: '还没有笔记。点「＋ 新笔记」写下第一条吧。' }));
+
+  const gone = all.filter((n) => n.deleted_at > 0 && n.text.trim()).sort((a, b) => b.deleted_at - a.deleted_at);
+  fill(ui.deleted, gone.length
+    ? [h('button', { class: 'notes-deleted-toggle', type: 'button', onclick: () => { notes.showDeleted = !notes.showDeleted; renderNoteList(); } },
+        `${notes.showDeleted ? '▾' : '▸'} 最近删除（${gone.length}）`),
+      notes.showDeleted
+        ? [...gone.map((n) => h('div', { class: 'del-item' },
+            h('span', { text: noteLines(n.text)[0] || '（空白）', title: `${n.deleted_by || '有人'} 删除于 ${timeAgo(n.deleted_at)}` }),
+            h('button', { class: 'note-btn', type: 'button', onclick: () => restoreNote(n.id) }, '恢复'))),
+          h('div', { class: 'del-note', text: '删除 30 天后会彻底清除' })]
+        : null]
+    : null);
+}
+
+function noteItem(n) {
+  const open = n.id === notes.openId;
+  const [title, second] = noteLines(open ? notes.ui.text.value : n.text);
+  const writing = othersWriting(n);
+  return h('button', { class: `note-item${open ? ' active' : ''}`, type: 'button', onclick: () => go(`#/notes/${n.id}`) },
+    h('div', { class: 'ni-title' }, n.pinned ? h('span', { class: 'ni-pin', text: '置顶' }) : null, title || '新笔记'),
+    h('div', { class: 'ni-sub' },
+      writing
+        ? h('span', { class: 'ni-live', text: `${n.updated_by} 正在写…` })
+        : h('span', { text: `${timeAgo(n.updated_at)}${n.updated_by ? ` · ${n.updated_by}` : ''}` }),
+      second ? h('span', { class: 'ni-snip', text: second }) : null));
+}
+
+function renderEditorMeta() {
+  const ui = notes.ui;
+  if (!ui) return;
+  const id = notes.openId;
+  ui.wrap.classList.toggle('open', !!id);
+  ui.editor.classList.toggle('blank', !id);
+  const n = id && id !== 'new' ? notes.list.get(id) : null;
+  const deleted = !!n && n.deleted_at != null;
+  const writing = othersWriting(n) && !isDirty();
+  ui.text.readOnly = deleted || writing;
+  ui.pin.hidden = !n || deleted;
+  ui.del.hidden = !n || deleted;
+  ui.pin.textContent = n?.pinned ? '取消置顶' : '置顶';
+  if (!n) fill(ui.meta, id === 'new' ? '新笔记' : '');
+  else {
+    const edited = n.rev > 1 && n.updated_by;
+    fill(ui.meta, `${n.created_by || '有人'} 写于 ${timeAgo(n.created_at)}`,
+      edited ? ` · ${n.updated_by} 改于 ${timeAgo(n.edited_at || n.updated_at)}` : null);
+  }
+  if (deleted) {
+    fill(ui.banner, h('span', { text: `${n.deleted_by || '有人'} 删除了这条笔记。` }),
+      n.deleted_at > 0 ? h('button', { class: 'note-btn', type: 'button', onclick: () => restoreNote(n.id) }, '恢复') : null);
+  } else if (writing) {
+    fill(ui.banner, h('span', { class: 'live-dot' }), h('span', { text: `${n.updated_by} 正在写这条笔记，停笔几秒后你就可以接着写。` }));
+  }
+  ui.banner.hidden = !(deleted || writing);
+}
+
+async function openNote(id) {
+  if (id === notes.openId) {
+    renderNoteList();
+    renderEditorMeta();
+    return;
+  }
+  if (!(await leaveNote())) {
+    history.replaceState(null, '', `#/notes/${notes.openId}`);
+    renderNoteList();
+    return;
+  }
+  const n = id && id !== 'new' ? notes.list.get(id) : null;
+  if (id && id !== 'new' && !n) {
+    toast('找不到这条笔记，可能已经被彻底删除了');
+    id = null;
+  }
+  notes.openId = id;
+  notes.baseRev = n ? n.rev : 0;
+  notes.saved = n ? n.text : '';
+  notes.firstDirty = 0;
+  notes.ui.text.value = notes.saved;
+  notes.ui.text.scrollTop = 0;
+  setNoteStatus('');
+  renderNoteList();
+  renderEditorMeta();
+}
+
+// 离开一条笔记：先把没保存的字存好；如果它被清空了，就顺手删掉（不进「最近删除」）
+async function leaveNote() {
+  if (!notes.openId) return true;
+  await flushNote();
+  if (isDirty()) {
+    toast('这条还没保存成功（网络不好？），稍等一下再切换');
+    return false;
+  }
+  const id = notes.openId;
+  const n = notes.list.get(id);
+  notes.openId = null;
+  clearTimeout(notes.timer);
+  if (n && n.deleted_at == null && !n.text.trim()) {
+    const r = await notesFetch(`api/notes/${id}`, jsonBody('DELETE', { author: me() })).catch(() => null);
+    if (r?.ok) ingestOwn(r.data.note);
+  }
+  return true;
+}
+
+function scheduleSave() {
+  clearTimeout(notes.timer);
+  if (!isDirty()) return;
+  if (!notes.firstDirty) notes.firstDirty = Date.now();
+  // 停手 0.8 秒就保存；一直在打字的话，最多 3 秒也保存一次，对方能看到你在写
+  const wait = Math.min(800, Math.max(0, notes.firstDirty + 3000 - Date.now()));
+  notes.timer = setTimeout(saveNote, wait);
+  setNoteStatus('未保存');
+}
+
+async function flushNote() {
+  clearTimeout(notes.timer);
+  if (notes.saving) await notes.saving;
+  if (isDirty()) await saveNote();
+}
+
+async function saveNote() {
+  clearTimeout(notes.timer);
+  if (notes.saving || !isDirty()) return notes.saving;
+  const id = notes.openId;
+  const text = notes.ui.text.value;
+  notes.firstDirty = 0;
+  setNoteStatus('保存中…');
+  let failed = false;
+  notes.saving = (async () => {
+    try {
+      const r = id === 'new'
+        ? await notesFetch('api/notes', jsonBody('POST', { text, author: me() }))
+        : await notesFetch(`api/notes/${id}`, jsonBody('PUT', { text, base_rev: notes.baseRev, author: me() }));
+      let saved = r.ok ? r.data.note : null;
+      if (!r.ok && r.status === 409 && r.data.note) {
+        // 对方先改了（或删了）这条：对方的版本留在原来那条，我写的另存成一条新笔记
+        const other = r.data.note;
+        notes.list.set(other.id, other);
+        const c = await notesFetch('api/notes', jsonBody('POST', { text, author: me() }));
+        if (!c.ok) throw new Error(c.data.error || '保存失败');
+        saved = c.data.note;
+        const who = other.deleted_at != null ? `${other.deleted_by || '对方'}刚把这条删了` : `${other.updated_by || '对方'}刚刚也改了这条`;
+        toast(`${who}，你写的内容另存成了一条新笔记`);
+      }
+      if (!saved) throw new Error(r.data.error || `保存失败（${r.status}）`);
+      notes.list.set(saved.id, saved);
+      notes.cursor = Math.max(notes.cursor, saved.updated_at || 0);
+      if (notes.openId === id) {
+        notes.openId = saved.id;
+        notes.baseRev = saved.rev;
+        notes.saved = text;
+        if (saved.id !== id) history.replaceState(null, '', `#/notes/${saved.id}`);
+      }
+    } catch (e) {
+      if (e.message === 'auth') return;
+      failed = true;
+      setNoteStatus('保存失败，稍后自动重试', true);
+      if (notes.openId === id) notes.timer = setTimeout(saveNote, 5000);
+    } finally {
+      notes.saving = null;
+    }
+  })();
+  await notes.saving;
+  if (!failed) {
+    if (isDirty()) scheduleSave();
+    else if (notes.openId) setNoteStatus('已保存');
+  }
+  renderNoteList();
+  renderEditorMeta();
+}
+
+function startNotesPolling() {
+  if (notes.pollTimer) return;
+  const delay = () => {
+    const n = notes.openId && notes.list.get(notes.openId);
+    if (othersWriting(n)) return 1500; // 对方正在写这条：看得更勤一点
+    const idle = Date.now() - notes.lastActive;
+    return idle < 120000 ? 4000 : idle < 600000 ? 20000 : 60000; // 没人动就慢慢放缓，省请求次数
+  };
+  const tick = async () => {
+    clearTimeout(notes.pollTimer);
+    notes.pollTimer = setTimeout(tick, delay());
+    if (document.hidden || !notes.loaded || !$('#view-notes').classList.contains('active')) return;
+    try {
+      const r = await notesFetch(`api/notes?since=${notes.cursor}`);
+      if (r.ok && ingest(r.data.notes)) renderNoteList();
+    } catch {
+      /* 网络不好，下次再试 */
+    }
+    renderEditorMeta(); // 「正在写」的提示到时间自动消失
+  };
+  notes.pollNow = tick;
+  notes.pollTimer = setTimeout(tick, delay());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (isDirty()) saveNote();
+    } else {
+      notes.lastActive = Date.now();
+      tick();
+    }
+  });
+  for (const ev of ['pointerdown', 'keydown']) {
+    document.addEventListener(ev, () => { notes.lastActive = Date.now(); }, { passive: true });
+  }
+}
+
+async function togglePin() {
+  const n = notes.list.get(notes.openId);
+  if (!n) return;
+  const r = await notesFetch(`api/notes/${n.id}/pin`, jsonBody('POST', { pinned: !n.pinned, author: me() })).catch(() => null);
+  if (r?.ok) ingestOwn(r.data.note);
+  else toast(r?.data.error || '没改成功，再试一次？');
+}
+
+function deleteNote() {
+  const n = notes.list.get(notes.openId);
+  if (!n) return;
+  openModal('删除这条笔记？',
+    h('p', { text: '删除后 30 天内，可以在笔记列表最下面的「最近删除」里找回来。' }),
+    [h('button', { class: 'btn', type: 'button', onclick: () => closeModal() }, '取消'),
+      h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+        closeModal();
+        await flushNote();
+        const r = await notesFetch(`api/notes/${n.id}`, jsonBody('DELETE', { author: me() })).catch(() => null);
+        if (!r?.ok) return toast(r?.data.error || '没删成功，再试一次？');
+        notes.openId = null;
+        ingestOwn(r.data.note);
+        go('#/notes');
+        toast('已删除，30 天内可以找回');
+      } }, '删除')]);
+}
+
+async function restoreNote(id) {
+  const r = await notesFetch(`api/notes/${id}/restore`, jsonBody('POST', { author: me() })).catch(() => null);
+  if (!r?.ok) return toast(r?.data.error || '没恢复成功，再试一次？');
+  ingestOwn(r.data.note);
+  if (notes.openId === id) notes.saved = r.data.note.text;
+  go(`#/notes/${id}`);
+  toast('已恢复');
+}
+
+// 问一下「你是谁」：每条笔记旁边会写上是谁写的、谁改的
+function askName() {
+  return new Promise((resolve) => {
+    const known = [...new Set([...notes.list.values()].flatMap((n) => [n.created_by, n.updated_by]).filter(Boolean))];
+    const input = h('input', { class: 'field', type: 'text', maxlength: '20', placeholder: '你的名字', value: me() });
+    const done = (name) => {
+      const v = String(name || '').trim().slice(0, 20);
+      if (!v) return input.focus();
+      setMe(v);
+      closeModal();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') done(input.value);
+    });
+    openModal('你是谁？',
+      h('div', { class: 'name-ask' },
+        h('p', { text: '记事本会在每条笔记旁边写上是谁写的、谁改的。这台设备会记住你的名字，以后不用再填。' }),
+        known.length
+          ? h('div', { class: 'name-chips' }, h('span', { class: 'muted', text: '点一下选：' }),
+              known.map((k) => h('button', { class: 'chip', type: 'button', onclick: () => done(k) }, k)))
+          : null,
+        input),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => done(input.value) }, '好了'));
+    modal.cleanups.push(() => {
+      renderNoteList();
+      renderEditorMeta();
+      resolve(me());
+    });
+    setTimeout(() => input.focus(), 50);
+  });
 }
 
 // ---------- 弹窗 ----------
